@@ -1,0 +1,540 @@
+name: Sync, patch, test, build, and release
+
+on:
+  schedule:
+    - cron: '37 18 * * *'
+  push:
+    branches:
+      - 'codex/**'
+    paths-ignore:
+      - 'README.md'
+      - 'ARCHIVE.md'
+      - 'task-cursor.md'
+      - 'postponed-tasks.md'
+  workflow_dispatch:
+    inputs:
+      force_rebuild:
+        description: Rebuild and replace assets even when this upstream tag already has a release
+        required: false
+        type: boolean
+        default: true
+      validation_only:
+        description: Build and validate all artifacts without creating/updating a Release or touching Issues
+        required: false
+        type: boolean
+        default: false
+      regression_base:
+        description: Optional full 40-char commit SHA for Red -> Green baseline verification (validation_only)
+        required: false
+        type: string
+        default: ''
+
+concurrency:
+  group: mihomo-persistent-pin-release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  issues: write
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  prepare:
+    name: Resolve and patch upstream
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    outputs:
+      should_build: ${{ steps.resolve.outputs.should_build }}
+      validation_only: ${{ steps.resolve.outputs.validation_only }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      upstream_sha: ${{ steps.patch.outputs.upstream_sha }}
+      patched_sha: ${{ steps.patch.outputs.patched_sha }}
+    steps:
+      - name: Check out trusted builder
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Resolve latest stable MetaCubeX/mihomo release
+        id: resolve
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE_REBUILD: ${{ github.event_name == 'workflow_dispatch' && inputs.force_rebuild || false }}
+          EFFECTIVE_VALIDATION_ONLY: ${{ github.event_name == 'push' || github.ref != 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && inputs.validation_only) }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REPOSITORY" != 'lovitus/mihomo' ]]; then
+            echo "This builder workflow is restricted to lovitus/mihomo" >&2
+            exit 1
+          fi
+
+          tag="$(gh api repos/MetaCubeX/mihomo/releases/latest --jq .tag_name)"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+            echo "Unexpected upstream stable tag: $tag" >&2
+            exit 1
+          }
+
+          validation_only=false
+          if [[ "$EFFECTIVE_VALIDATION_ONLY" == 'true' ]]; then
+            validation_only=true
+          fi
+
+          should_build=true
+          if [[ "$validation_only" != 'true' && "$FORCE_REBUILD" != 'true' ]] && gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${tag}" >/dev/null 2>&1; then
+            should_build=false
+          fi
+
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "validation_only=$validation_only" >> "$GITHUB_OUTPUT"
+          echo "should_build=$should_build" >> "$GITHUB_OUTPUT"
+          echo "Latest upstream release is $tag; should_build=$should_build; validation_only=$validation_only"
+
+      - name: Clone exact upstream release and apply reviewed patches
+        id: patch
+        if: steps.resolve.outputs.should_build == 'true'
+        shell: bash
+        env:
+          UPSTREAM_TAG: ${{ steps.resolve.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$UPSTREAM_TAG" --no-tags https://github.com/MetaCubeX/mihomo.git source
+          cd source
+          upstream_sha="$(git rev-parse HEAD)"
+          git config user.name 'mihomo-persistent-pin-builder'
+          git config user.email 'actions@users.noreply.github.com'
+
+          # Keep the reviewed v1.19.34 base blobs available for git am --3way on future tags
+          # without moving HEAD away from $UPSTREAM_TAG.
+          git fetch --no-tags --depth=1 origin 0455d0d28c4526937380505153e65a843d8612e8
+
+          git am --3way ../patches/0001-*.patch
+          git am --3way ../patches/0002-*.patch
+          git am --3way ../patches/0003-*.patch
+          git am --3way ../patches/0004-*.patch
+          git am --3way ../patches/0005-*.patch
+
+          echo "upstream_sha=$upstream_sha" >> "$GITHUB_OUTPUT"
+          echo "patched_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Run builder contract unit tests and verify patch scope
+        if: steps.resolve.outputs.should_build == 'true'
+        shell: bash
+        env:
+          UPSTREAM_SHA: ${{ steps.patch.outputs.upstream_sha }}
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s tests -v
+          scripts/verify-source.sh source "$UPSTREAM_SHA"
+
+      - name: Package patched source
+        if: steps.resolve.outputs.should_build == 'true'
+        shell: bash
+        run: tar --exclude='source/.git' -czf source.tgz source
+
+      - name: Upload patched source for test and build jobs
+        if: steps.resolve.outputs.should_build == 'true'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: patched-source
+          path: source.tgz
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+  test:
+    name: Test (${{ matrix.lane }})
+    needs: prepare
+    permissions:
+      contents: read
+    if: needs.prepare.outputs.should_build == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        lane:
+          - vet-race-red-green
+          - unit-default
+          - unit-gvisor
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out trusted builder
+        if: matrix.lane == 'vet-race-red-green'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Clone exact upstream commit and apply patches for git-backed checks
+        if: matrix.lane == 'vet-race-red-green'
+        shell: bash
+        env:
+          UPSTREAM_TAG: ${{ needs.prepare.outputs.tag }}
+          EXPECTED_UPSTREAM_SHA: ${{ needs.prepare.outputs.upstream_sha }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$UPSTREAM_TAG" --no-tags https://github.com/MetaCubeX/mihomo.git source
+          cd source
+          [[ "$(git rev-parse HEAD)" == "$EXPECTED_UPSTREAM_SHA" ]] || {
+            echo "upstream tag $UPSTREAM_TAG moved since prepare" >&2
+            exit 1
+          }
+          git config user.name 'mihomo-persistent-pin-builder'
+          git config user.email 'actions@users.noreply.github.com'
+          git fetch --no-tags --depth=1 origin 0455d0d28c4526937380505153e65a843d8612e8
+          git am --3way ../patches/0001-*.patch
+          git am --3way ../patches/0002-*.patch
+          git am --3way ../patches/0003-*.patch
+          git am --3way ../patches/0004-*.patch
+          git am --3way ../patches/0005-*.patch
+
+      - name: Download patched source
+        if: matrix.lane != 'vet-race-red-green'
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: patched-source
+          path: _source
+
+      - name: Extract patched source
+        if: matrix.lane != 'vet-race-red-green'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir source
+          tar -xzf _source/source.tgz -C source --strip-components=1
+
+      - name: Set up Go 1.26
+        uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
+        with:
+          go-download-base-url: 'https://github.com/MetaCubeX/go/releases/download/build'
+          go-version: '1.26'
+          cache-dependency-path: source/go.sum
+
+      - name: Run scoped go vet and race tests
+        if: matrix.lane == 'vet-race-red-green'
+        shell: bash
+        working-directory: source
+        run: |
+          set -euo pipefail
+          CGO_ENABLED=0 GOTOOLCHAIN=local go vet ./adapter/outboundgroup ./hub/route
+          CGO_ENABLED=0 GOTOOLCHAIN=local go vet -tags "with_gvisor" ./adapter/outboundgroup ./hub/route
+          CGO_ENABLED=1 GOTOOLCHAIN=local SKIP_CONCURRENT_TEST=1 SKIP_INTEROP_TEST=1 go test -race -count=1 ./adapter/outboundgroup ./hub/route
+
+      - name: Candidate Red -> Green verification (no change to scheduled release gates)
+        if: >-
+          ${{
+            matrix.lane == 'vet-race-red-green' &&
+            needs.prepare.outputs.validation_only == 'true' &&
+            (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.regression_base != ''))
+          }}
+        shell: bash
+        env:
+          UPSTREAM_SHA: ${{ needs.prepare.outputs.upstream_sha }}
+          REGRESSION_BASE: ${{ github.event_name == 'workflow_dispatch' && inputs.regression_base || '' }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$REGRESSION_BASE" ]]; then
+            scripts/verify-red-green.sh source "$UPSTREAM_SHA" "$REGRESSION_BASE"
+          else
+            scripts/verify-red-green.sh source "$UPSTREAM_SHA"
+          fi
+
+      - name: Run full-tree Go tests (default tags)
+        if: matrix.lane == 'unit-default'
+        shell: bash
+        working-directory: source
+        run: |
+          set -euo pipefail
+          CGO_ENABLED=0 GOTOOLCHAIN=local SKIP_CONCURRENT_TEST=1 SKIP_INTEROP_TEST=1 go test ./... -count=1
+
+      - name: Run full-tree Go tests (with_gvisor)
+        if: matrix.lane == 'unit-gvisor'
+        shell: bash
+        working-directory: source
+        run: |
+          set -euo pipefail
+          CGO_ENABLED=0 GOTOOLCHAIN=local SKIP_CONCURRENT_TEST=1 SKIP_INTEROP_TEST=1 go test -tags "with_gvisor" ./... -count=1
+
+  build:
+    name: Build ${{ matrix.shard }}
+    needs: prepare
+    permissions:
+      contents: read
+    if: needs.prepare.outputs.should_build == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: go126-linux-x86
+            go_version: '1.26'
+            go_base_url: 'https://github.com/MetaCubeX/go/releases/download/build'
+          - shard: go126-linux-arm
+            go_version: '1.26'
+            go_base_url: 'https://github.com/MetaCubeX/go/releases/download/build'
+          - shard: go126-linux-mips
+            go_version: '1.26'
+            go_base_url: 'https://github.com/MetaCubeX/go/releases/download/build'
+          - shard: go126-linux-other
+            go_version: '1.26'
+            go_base_url: 'https://github.com/MetaCubeX/go/releases/download/build'
+          - shard: go126-darwin
+            go_version: '1.26'
+            go_base_url: 'https://github.com/MetaCubeX/go/releases/download/build'
+          - shard: go126-windows
+            go_version: '1.26'
+            go_base_url: 'https://github.com/MetaCubeX/go/releases/download/build'
+          - shard: go126-freebsd
+            go_version: '1.26'
+            go_base_url: 'https://github.com/MetaCubeX/go/releases/download/build'
+          - shard: go126-android
+            go_version: '1.26'
+            go_base_url: 'https://github.com/MetaCubeX/go/releases/download/build'
+            needs_ndk: true
+          - shard: loong64-abi1
+            go_version: '1.26.0'
+            go_base_url: 'https://github.com/MetaCubeX/loongarch64-golang/releases/download/1.26.0'
+          - shard: go125
+            go_version: '1.25'
+            go_base_url: 'https://github.com/MetaCubeX/go/releases/download/build'
+          - shard: go124
+            go_version: '1.24'
+            go_base_url: 'https://github.com/MetaCubeX/go/releases/download/build'
+          - shard: go123
+            go_version: '1.23'
+            go_base_url: 'https://github.com/MetaCubeX/go/releases/download/build'
+          - shard: go122
+            go_version: '1.22'
+            go_base_url: 'https://github.com/MetaCubeX/go/releases/download/build'
+          - shard: go121
+            go_version: '1.21'
+            go_base_url: 'https://github.com/MetaCubeX/go/releases/download/build'
+          - shard: go120-win
+            go_version: '1.20'
+            go_base_url: 'https://github.com/MetaCubeX/go/releases/download/build'
+          - shard: go120-unix
+            go_version: '1.20'
+            go_base_url: 'https://github.com/MetaCubeX/go/releases/download/build'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out trusted builder scripts
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Download patched source
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: patched-source
+          path: _source
+
+      - name: Extract patched source
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir source
+          tar -xzf _source/source.tgz -C source --strip-components=1
+
+      - name: Set up Go (${{ matrix.go_version }})
+        uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
+        with:
+          go-download-base-url: ${{ matrix.go_base_url }}
+          go-version: ${{ matrix.go_version }}
+          cache-dependency-path: source/go.sum
+
+      - name: Set up Android NDK
+        if: matrix.needs_ndk == true
+        id: setup-ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r29-beta1
+
+      - name: Build matrix shard (${{ matrix.shard }})
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          NDK_PATH: ${{ matrix.needs_ndk == true && steps.setup-ndk.outputs.ndk-path || '' }}
+        run: python3 scripts/build-shard.py source dist-shard "${{ matrix.shard }}" "$RELEASE_TAG"
+
+      - name: Verify installed Linux DEB/RPM packages and persistent-pin binary behavior
+        if: matrix.shard == 'go126-linux-x86'
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: scripts/verify-linux-packages.sh source dist-shard "$RELEASE_TAG"
+
+      - name: Upload shard artifacts
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: mihomo-shard-${{ matrix.shard }}
+          path: dist-shard/*
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+  release:
+    name: Validate complete release and optionally publish
+    needs: [prepare, test, build]
+    if: needs.prepare.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out trusted builder
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Download all shard artifacts
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          pattern: mihomo-shard-*
+          path: release-artifacts
+          merge-multiple: false
+
+      - name: Collect final packages and reject duplicate filenames
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob dotglob
+          mkdir dist
+          for artifact in release-artifacts/*; do
+            for file in "$artifact"/*; do
+              name="${file##*/}"
+              [[ -f "$file" && ! -L "$file" && ! -e "dist/$name" ]] || {
+                echo "Unexpected or duplicate release entry: $file" >&2
+                exit 1
+              }
+              mv -- "$file" "dist/$name"
+            done
+          done
+
+      - name: Download patched source
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: patched-source
+          path: source-archive
+
+      - name: Validate the complete 127-file upstream asset contract
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: scripts/validate-release-assets.sh dist "$RELEASE_TAG"
+
+      - name: Generate and strictly verify release manifests, provenance, and notes
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          UPSTREAM_SHA: ${{ needs.prepare.outputs.upstream_sha }}
+          PATCHED_SHA: ${{ needs.prepare.outputs.patched_sha }}
+        run: |
+          scripts/generate-release-manifests.sh \
+            dist \
+            source-archive/source.tgz \
+            release.md \
+            "$RELEASE_TAG" \
+            "$UPSTREAM_SHA" \
+            "$PATCHED_SHA" \
+            "$GITHUB_SHA"
+
+      - name: Save the complete validated candidate
+        if: needs.prepare.outputs.validation_only == 'true'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: validated-release-candidate
+          path: |
+            dist
+            release.md
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+      - name: Create or update GitHub release
+        if: >-
+          ${{
+            github.ref == 'refs/heads/main' &&
+            github.event_name != 'push' &&
+            needs.prepare.outputs.validation_only != 'true' &&
+            !(github.event_name == 'workflow_dispatch' && inputs.validation_only)
+          }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release edit "$RELEASE_TAG" --title "mihomo $RELEASE_TAG · persistent pin" --notes-file release.md --latest
+          else
+            gh release create "$RELEASE_TAG" --target "$GITHUB_SHA" --title "mihomo $RELEASE_TAG · persistent pin" --notes-file release.md --latest
+          fi
+          gh release upload "$RELEASE_TAG" dist/* --clobber
+
+      - name: Close an earlier automation failure issue
+        if: >-
+          ${{
+            success() &&
+            github.ref == 'refs/heads/main' &&
+            github.event_name != 'push' &&
+            needs.prepare.outputs.validation_only != 'true' &&
+            !(github.event_name == 'workflow_dispatch' && inputs.validation_only)
+          }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          issue="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --json number,title --jq '.[] | select(.title == "[automation] mihomo persistent-pin build failed") | .number' | head -n 1)"
+          if [[ -n "$issue" ]]; then
+            gh issue close "$issue" --repo "$GITHUB_REPOSITORY" --comment "Recovered in ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}."
+          fi
+
+  report-failure:
+    name: Report automation failure
+    needs: [prepare, test, build, release]
+    if: >-
+      ${{
+        always() &&
+        github.ref == 'refs/heads/main' &&
+        github.event_name != 'push' &&
+        !(github.event_name == 'workflow_dispatch' && inputs.validation_only) &&
+        (
+          needs.prepare.result == 'failure' ||
+          (
+            needs.prepare.outputs.should_build == 'true' &&
+            (
+              needs.test.result != 'success' ||
+              needs.build.result != 'success' ||
+              needs.release.result != 'success'
+            )
+          )
+        )
+      }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Create or update one failure issue
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREPARE_RESULT: ${{ needs.prepare.result }}
+          TEST_RESULT: ${{ needs.test.result }}
+          BUILD_RESULT: ${{ needs.build.result }}
+          RELEASE_RESULT: ${{ needs.release.result }}
+          UPSTREAM_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          title='[automation] mihomo persistent-pin build failed'
+          body="$(cat <<EOF
+          The automated full-matrix mihomo persistent-pin build did not complete.
+
+          - Upstream tag: ${UPSTREAM_TAG:-unresolved}
+          - Prepare: ${PREPARE_RESULT}
+          - Go tests: ${TEST_RESULT}
+          - Build matrix: ${BUILD_RESULT}
+          - Release validation/publish: ${RELEASE_RESULT}
+          - Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+
+          No partial GitHub Release was published. Resolve the failed job and run the workflow manually with force_rebuild enabled.
+          EOF
+          )"
+          echo "$body" >> "$GITHUB_STEP_SUMMARY"
+          issue="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --json number,title --jq '.[] | select(.title == "[automation] mihomo persistent-pin build failed") | .number' | head -n 1)"
+          if [[ -n "$issue" ]]; then
+            gh issue comment "$issue" --repo "$GITHUB_REPOSITORY" --body "$body"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+          fi
